@@ -4,7 +4,7 @@ from io import StringIO
 import pytest
 
 import sqlparse
-from sqlparse import lexer
+from sqlparse import keywords, lexer
 from sqlparse import sql, tokens as T
 
 
@@ -240,3 +240,86 @@ def test_cli_commands():
     p = sqlparse.parse('\\copy')[0]
     assert len(p.tokens) == 1
     assert p.tokens[0].ttype == T.Command
+
+
+@pytest.mark.parametrize('sql, expected', [
+    # A "/*", "*/" or "$$" that merely looks like a delimiter because it
+    # sits inside a string literal or behind a "--" comment must not
+    # consume the closing delimiter of the next real one.
+    ("SELECT '/*' FROM t; /* c */ SELECT 1",
+     (T.Comment.Multiline, '/* c */')),
+    ("SELECT '*/' FROM t; /* c */ SELECT 1",
+     (T.Comment.Multiline, '/* c */')),
+    ("SELECT '/*+' FROM t; /*+ h */ SELECT 1",
+     (T.Comment.Multiline.Hint, '/*+ h */')),
+    ("-- /*\n/* c */ SELECT 1",
+     (T.Comment.Multiline, '/* c */')),
+    ('SELECT "/*" FROM t; /* c */ SELECT 1',
+     (T.Comment.Multiline, '/* c */')),
+    ("SELECT '$$' FROM t, $$x$$",
+     (T.Literal, '$$x$$')),
+    ("-- $$\nDO $$ BEGIN NULL; END $$",
+     (T.Literal, '$$ BEGIN NULL; END $$')),
+    ("SELECT '$t$' FROM t, $t$x$t$",
+     (T.Literal, '$t$x$t$')),
+    # The closing delimiter may start inside the match of the opening one.
+    ('SELECT $$$$', (T.Literal, '$$$$')),
+    ('SELECT $$$a$$', (T.Literal, '$$$a$$')),
+])
+def test_delimiters_in_strings_and_comments(sql, expected):
+    assert expected in list(lexer.tokenize(sql))
+
+
+def test_lexer_has_no_rescanning_delimiter_regex():
+    """No per-position lexer regex may scan ahead for a closing delimiter.
+
+    CVE-2026-59893 (GHSA-prg7-hcfm-mfcr): dollar-quoted literals and
+    multiline comments were matched with a lazy dot-all quantifier
+    terminated by a backreference or a literal delimiter, applied at
+    every text position by the lexer loop, so every unclosed opener
+    re-scanned the rest of the input.
+    """
+    for regex, _ in keywords.SQL_REGEX:
+        assert '[\\s\\S]*?' not in regex, regex
+    for rexmatch, _ in lexer.Lexer.get_default_instance()._SQL_REGEX:
+        pattern = rexmatch.__self__.pattern
+        assert '[\\s\\S]*?' not in pattern, pattern
+
+
+@pytest.mark.parametrize('opener', ['$a{0}$x', '/* c{0}', '/*+ h{0}'])
+def test_unclosed_delimiters_resolved_once_per_opener(monkeypatch, opener):
+    """Each unclosed opener costs one lookup, not a rescan of the tail.
+
+    CVE-2026-59893: with many unique unclosed `$tag$` or `/*` openers
+    the lexer re-scanned the remaining input once per opener, O(n**2).
+    """
+    n = 2000
+    sql_str = ' '.join(opener.format(i) for i in range(n))
+
+    calls = [0]
+    original = keywords.DelimitedSpans.resolve
+
+    def counting(self, pos):
+        calls[0] += 1
+        return original(self, pos)
+
+    monkeypatch.setattr(keywords.DelimitedSpans, 'resolve', counting)
+    stream = list(lexer.tokenize(sql_str))
+
+    assert calls[0] == n
+    assert ''.join(value for _, value in stream) == sql_str
+    assert not any(ttype in (T.Literal, T.Comment.Multiline)
+                   for ttype, _ in stream)
+
+
+def test_many_unclosed_openers_still_pair_with_closer():
+    """Unclosed openers in between must not break delimiter pairing."""
+    n = 2000
+    body = ' '.join('/* c{0}'.format(i) for i in range(n)) + ' */'
+    stream = list(lexer.tokenize(body + ' SELECT 1'))
+    assert stream[0] == (T.Comment.Multiline, body)
+
+    body = '$q$ {0} $q$'.format(
+        ' '.join('$a{0}$x'.format(i) for i in range(n)))
+    stream = list(lexer.tokenize(body + ' SELECT 1'))
+    assert stream[0] == (T.Literal, body)
