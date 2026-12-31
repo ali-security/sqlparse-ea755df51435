@@ -24,6 +24,38 @@ def test_grouping_comments():
     assert len(parsed.tokens) == 2
 
 
+def test_grouping_comment_only_input_not_rescanned(monkeypatch):
+    """group_comments must not rescan the tail per comment token.
+
+    CVE-2026-71491: on comment-only input group_comments searched the
+    remaining tokens for a terminator once per comment token, so a
+    statement of n single-line comments cost O(n**2).
+    """
+    n = 500
+    s = '-- c\n' * n
+
+    calls = [0]
+    original = sql.TokenList.token_not_matching
+
+    def counting(self, funcs, idx):
+        calls[0] += 1
+        return original(self, funcs, idx)
+
+    monkeypatch.setattr(sql.TokenList, 'token_not_matching', counting)
+    parsed = sqlparse.parse(s)[0]
+
+    # Unpatched: one tail scan per comment token, i.e. n calls.
+    assert calls[0] < 10
+    assert parsed.value == s
+    assert sqlparse.format(s, strip_comments=True).strip() == ''
+
+
+def test_grouping_comments_before_statement_still_grouped():
+    parsed = sqlparse.parse('-- a\n-- b\nSELECT 1')[0]
+    assert isinstance(parsed.tokens[0], sql.Comment)
+    assert parsed.tokens[0].value == '-- a\n-- b\n'
+
+
 @pytest.mark.parametrize('s', ['foo := 1;', 'foo := 1'])
 def test_grouping_assignment(s):
     parsed = sqlparse.parse(s)[0]
