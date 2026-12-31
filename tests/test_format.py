@@ -1,7 +1,12 @@
+import itertools
+
 import pytest
 
 import sqlparse
+from sqlparse import filters, sql
+from sqlparse import tokens as T
 from sqlparse.exceptions import SQLParseError
+from sqlparse.filters import reindent
 
 
 class TestFormat:
@@ -738,3 +743,175 @@ def test_format_right_margin_invalid_option(right_margin):
 def test_format_right_margin():
     # TODO: Needs better test, only raises exception right now
     sqlparse.format('foo', right_margin="79")
+
+
+def _count_reindent_value_reads(monkeypatch):
+    """Count token value reads made while ReindentFilter.process() runs.
+
+    Measuring a line offset reads the value of every token it visits, so
+    this counts that work however the measuring is implemented.
+    """
+    calls = [0]
+    active = [False]
+    slot = sql.Token.__dict__['value']
+
+    def get_value(self):
+        if active[0]:
+            calls[0] += 1
+        return slot.__get__(self, type(self))
+
+    def set_value(self, value):
+        slot.__set__(self, value)
+
+    original_process = filters.ReindentFilter.process
+
+    def counting_process(self, stmt):
+        active[0] = True
+        try:
+            return original_process(self, stmt)
+        finally:
+            active[0] = False
+
+    monkeypatch.setattr(sql.Token, 'value', property(get_value, set_value))
+    monkeypatch.setattr(filters.ReindentFilter, 'process', counting_process)
+    return calls
+
+
+def _rescanned_line_len(stmt, token):
+    """Width of token's line as measured by rebuilding the whole prefix."""
+    if token.is_group:
+        token = next(token.flatten())
+    raw = []
+    for leaf in stmt.flatten():
+        if leaf is token:
+            break
+        raw.append(leaf.value)
+    return len((''.join(raw) or '\n').splitlines()[-1])
+
+
+def _line_state(text):
+    return (len((text or '\n').splitlines()[-1]),
+            len((text + '.').splitlines()[-1]) - 1,
+            text.endswith('\r'))
+
+
+# Every sample contains a parenthesis, so _get_offset() is always called.
+_REINDENT_SAMPLES = [
+    'select foo, bar, baz from table1, table2 where foo in (1, 2, 3)',
+    'select count(*) from (select * from foo);',
+    'select * from foo where bar = 1 and (baz = 2 or bzz = 3);',
+    "select 'abc' as foo, coalesce(col1, col2)||col3 as bar, col3 from t",
+    "select 'abc' as foo, json_build_object('a',  a, 'b', b, 'c', c, "
+    "'d', d, 'e', e) as col2 from my_table",
+    'select case when foo = 1 then (select 2) when foo = 3 then 4 '
+    'else 5 end from t',
+    'case(foo) when bar = 1 then 2 else 3 end',
+    '(foo as bar, bar1, bar2 as bar3, b4 as b5)',
+    'insert into foo(a, b) values (1, 2), (3, 4), (5, 6)',
+    'select a from t where (c1, c2) in ((1, 2), (3, 4), (5, 6))',
+    'select a from t where c1 in ((1), (2), (3)) and f((4), (5))',
+    'select a, -- first\n  (select b from c) -- second\n\n, d from e '
+    'where f in (1, 2)',
+    'select a -- c1\r\n, (b) from t\r\nwhere c in (1,\r\n2)\r\n',
+    'select a -- c1\r, (b) from t -- c2\rwhere c in (1,\r2)',
+    'select a /* multi\nline */, (b) from c where d in (\n1,\n\n2\n)',
+    "select 'x\ny' as a, (b) from c where d in ('e\r', 'f\n', 'g\r\n')",
+    "select 'x\x0cy z' as a, (b) -- c\x0bd\nfrom e where f in (1, 2)",
+    'select a from b; select c, d from e where f in (1, 2);\n\nselect (g)',
+    'select * from foo where bar in (select baz from qux -- c\n\n)',
+    'select a from b -- c\nwhere (d) in ((1), (2)) -- e\n',
+    '-- c\nselect a, (select b from c) as d -- e\nfrom f',
+    'update t set a = 1, b = (select c from d) where e in (1, 2)',
+    'with x as (select a from b) select * from x where y in (1, 2)',
+    'select (select (select a from b) from c) as d, e from f',
+    'select a, b from (select c, (d) from e union select f, g from h) x '
+    'where i between (1) and (2) group by j having (k) > 1 order by l',
+]
+
+_REINDENT_OPTIONS = [
+    {},
+    {'comma_first': True},
+    {'wrap_after': 12},
+    {'indent_after_first': True},
+    {'indent_columns': True},
+    {'indent_tabs': True},
+    {'strip_comments': True},
+]
+
+
+@pytest.mark.parametrize('template, item, options', [
+    # IN with a list of pairs -- the shape from the advisory.
+    ('SELECT a FROM t WHERE (c1, c2) IN ({0})', '(1, 2)', {}),
+    ('SELECT a FROM t WHERE (c1, c2) IN ({0})', '(1, 2)',
+     {'comma_first': True}),
+    # Single-element tuples and function arguments stay on one line.
+    ('SELECT a FROM t WHERE c1 IN ({0})', '(1)', {}),
+    ('SELECT f({0}) FROM t', '(1)', {}),
+    # VALUES lists are reindented by _process_values().
+    ('INSERT INTO t VALUES {0}', '(1)', {}),
+])
+def test_reindent_offset_not_rebuilt_per_tuple(
+        monkeypatch, template, item, options):
+    """Reindenting a tuple list must not rescan it once per tuple.
+
+    CVE-2026-84305 (GHSA-cfqr-cjx5-5jcm): ReindentFilter._get_offset()
+    rebuilt the statement prefix from its start on every call, and it
+    is called once per tuple, so format(reindent=True) cost O(n**2) in
+    the number of tuples.
+    """
+    calls = _count_reindent_value_reads(monkeypatch)
+
+    def reads(n):
+        calls[0] = 0
+        sql_str = template.format(', '.join([item] * n))
+        result = sqlparse.format(sql_str, reindent=True, **options)
+        assert result.count(item.split(',')[0]) == n
+        return calls[0]
+
+    small, large = reads(100), reads(400)
+    # Unpatched: 4x the tuples cost about 16x the reads.
+    assert 0 < small
+    assert large < 6 * small
+
+
+@pytest.mark.parametrize('options', _REINDENT_OPTIONS)
+@pytest.mark.parametrize('sql_str', _REINDENT_SAMPLES)
+def test_reindent_offsets_match_full_rescan(monkeypatch, sql_str, options):
+    """The fix for CVE-2026-84305 must not change any offset."""
+    checked = [0]
+    original = filters.ReindentFilter._get_offset
+
+    def checking_get_offset(self, token):
+        offset = original(self, token)
+        expected = (_rescanned_line_len(self._curr_stmt, token)
+                    - len(self.char * self.leading_ws))
+        assert offset == expected
+        checked[0] += 1
+        return offset
+
+    monkeypatch.setattr(filters.ReindentFilter, '_get_offset',
+                        checking_get_offset)
+    sqlparse.format(sql_str, reindent=True, **options)
+    assert checked[0] > 0
+
+
+def test_reindent_offset_matches_rescan_on_line_breaks():
+    values = ['a', '\n', '\r', '\r\n', 'b\r', '\nc', '\n\n', '']
+    rf = filters.ReindentFilter()
+    for combo in itertools.product(values, repeat=4):
+        leaves = [sql.Token(T.Text, value) for value in combo]
+        group = sql.TokenList(leaves[1:3])
+        stmt = sql.Statement([leaves[0], group, leaves[3]])
+        rf._curr_stmt = stmt
+        for token in leaves + [group]:
+            expected = _rescanned_line_len(stmt, token)
+            assert rf._get_offset(token) == expected, combo
+
+
+def test_reindent_line_state_matches_splitlines():
+    texts = [''.join(chars) for n in range(4)
+             for chars in itertools.product('a\n\r\x0c', repeat=n)]
+    for prefix in texts:
+        for text in texts:
+            state = reindent._advance_line(_line_state(prefix), text)
+            assert state == _line_state(prefix + text), (prefix, text)
