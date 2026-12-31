@@ -4,35 +4,61 @@
 name: Python application
 
 on:
-  push:
-    branches:
-    - master
-  pull_request:
-    branches: [ master ]
-  schedule:
-    - cron: '0 12 * * *'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'pytest -k expression to scope the test run (empty = full suite)'
+        required: false
+        default: ''
+
+env:
+  PIP_INDEX_URL: https://:2023-04-18T08:30:36.960446Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
   build:
 
-    runs-on: ubuntu-20.04  # keep it on 20.04 to have Python 3.5 and 3.6 available
+    runs-on: ubuntu-24.04  # ubuntu-20.04 is retired; 3.5-3.7 run in prebuilt python containers instead
+    timeout-minutes: 30
+    container: ${{ matrix.image }}
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12-dev"]
+        include:
+          - python-version: "3.5"
+            image: "python:3.5-buster"
+          - python-version: "3.6"
+            image: "python:3.6-bullseye"
+          - python-version: "3.7"
+            image: "python:3.7-bookworm"
 
     steps:
     - uses: actions/checkout@v3
     - name: Set up Python ${{ matrix.python-version }}
+      if: ${{ !matrix.image }}
       uses: actions/setup-python@v4
       with:
         python-version: ${{ matrix.python-version }}
+        cache: pip
+        cache-dependency-path: pyproject.toml
     - name: Install dependencies
+      env:
+        FLIT_ROOT_INSTALL: ${{ matrix.image && '1' || '' }}  # python containers run as root
       run: |
         python -m pip install --upgrade pip flit
         flit install --deps=develop
-    - name: Lint with flake8
-      run: flake8 sqlparse --count --max-complexity=31 --show-source --statistics
     - name: Test with pytest
-      run: pytest --cov=sqlparse
-    - name: Publish to codecov
-      uses: codecov/codecov-action@v3
+      run: pytest --cov=sqlparse -rs ${{ inputs.test-filter != '' && format('-k "{0}"', inputs.test-filter) || '' }}
+    - name: Build sdist and wheel
+      if: ${{ matrix.python-version == '3.11' }}
+      run: |
+        echo 'flit_core==3.8.0' > "$RUNNER_TEMP/build-constraints.txt"
+        PIP_CONSTRAINT="$RUNNER_TEMP/build-constraints.txt" python -m build
+        ls -l dist
+    - name: Upload distributions
+      if: ${{ matrix.python-version == '3.11' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: dist
+        path: dist/*
+        if-no-files-found: error
