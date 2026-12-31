@@ -1,7 +1,10 @@
+import sys
+
 import pytest
 
 import sqlparse
 from sqlparse import sql, tokens as T
+from sqlparse.exceptions import SQLParseError
 
 
 def test_issue9():
@@ -436,3 +439,26 @@ def test_comment_between_cte_clauses_issue632():
              baz AS ()
         SELECT * FROM baz;""")
     assert p.get_type() == "SELECT"
+
+
+@pytest.fixture
+def limit_recursion():
+    curr_limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(100)
+    yield
+    sys.setrecursionlimit(curr_limit)
+
+
+@pytest.mark.parametrize('nested_sql', [
+    '[' * 1000 + ']' * 1000,
+    '(' * 1000 + ')' * 1000,
+    'a[' * 1000 + ']' * 1000,
+], ids=['square_brackets', 'parenthesis', 'identifier_square_brackets'])
+def test_max_recursion(limit_recursion, nested_sql):
+    with pytest.raises(SQLParseError):
+        sqlparse.parse(nested_sql)
+
+
+def test_max_recursion_format(limit_recursion):
+    with pytest.raises(SQLParseError):
+        sqlparse.format('(' * 1000 + ')' * 1000, reindent=True)
